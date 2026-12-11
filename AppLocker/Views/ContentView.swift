@@ -28,14 +28,14 @@ struct ContentView: View {
                             Text("Accessibility Permission Required")
                                 .font(.headline)
                                 .foregroundColor(.primary)
-                            Text("Enable Accessibility to detect window close and reopen reliably.")
+                            Text("Turn on AppLocker in System Settings → Accessibility. If it’s missing, use + to add the copy you run.")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
 
                         Spacer()
 
-                        Button("Grant Access") {
+                        Button("Open Settings") {
                             manager.requestAccessibilityPermission()
                         }
                         .buttonStyle(.borderedProminent)
@@ -137,6 +137,10 @@ struct ContentView: View {
             }
         }
         .frame(minWidth: 500, minHeight: 400)
+        .onAppear { manager.checkAccessibilityPermission() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            manager.checkAccessibilityPermission()
+        }
         .alert("AppLocker", isPresented: Binding(
             get: { manager.statusMessage != nil },
             set: { if !$0 { manager.statusMessage = nil } }

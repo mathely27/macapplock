@@ -30,6 +30,7 @@ final class AppLockManager: ObservableObject {
     private var sessionIsActive = true
     private var authorizedWindowIDs: Set<CGWindowID> = []
     private var lastDiagnostic: String?
+    private var requestedAccessibilityPrompt = false
     private let logger = Logger(subsystem: "com.applock.AppLocker", category: "Protection")
 
     private init() {
@@ -58,12 +59,25 @@ final class AppLockManager: ObservableObject {
     }
 
     func checkAccessibilityPermission() {
-        hasAccessibilityPermission = AXIsProcessTrusted()
+        let trusted = AXIsProcessTrusted()
+        if hasAccessibilityPermission != trusted {
+            hasAccessibilityPermission = trusted
+        }
     }
 
     func requestAccessibilityPermission() {
-        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary
-        hasAccessibilityPermission = AXIsProcessTrustedWithOptions(options)
+        checkAccessibilityPermission()
+        guard !hasAccessibilityPermission else { return }
+
+        if !requestedAccessibilityPrompt {
+            requestedAccessibilityPrompt = true
+            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(options)
+        }
+
+        let settings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+        if let settings, NSWorkspace.shared.open(settings) { return }
+        statusMessage = "Open System Settings → Privacy & Security → Accessibility and enable AppLocker."
     }
 
     private func saveApps() {
