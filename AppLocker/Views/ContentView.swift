@@ -72,7 +72,7 @@ struct ContentView: View {
 
                 Divider()
 
-                Text("Protection stays on when AppLocker is closed. Apps lock again when you switch apps, quit them or lock your Mac.")
+                Text("Protection stays on when AppLocker is closed. Apps lock again when you close the last window, switch apps, quit or lock your Mac.")
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .padding(8)

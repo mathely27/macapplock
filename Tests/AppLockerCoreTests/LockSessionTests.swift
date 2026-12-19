@@ -93,4 +93,49 @@ final class LockSessionTests: XCTestCase {
         XCTAssertTrue(session.updateFocus(whatsapp, active: false, now: .infinity))
         XCTAssertFalse(session.allows(whatsapp))
     }
+
+    func testImmediateHideOrDeactivateBeforeFirstPollRequiresNewRequest() {
+        var session = LockSession()
+        for _ in 0..<1000 {
+            let request = session.begin(whatsapp)!
+            session.leaveForeground(whatsapp) // AppLocker hides it for the prompt
+            XCTAssertTrue(session.finish(request, process: whatsapp, success: true))
+            session.leaveForeground(whatsapp)
+            XCTAssertFalse(session.allows(whatsapp))
+        }
+    }
+
+    func testLastWindowClosesThenSameWindowReopensWithoutFocusChange() {
+        var session = LockSession()
+        let request = session.begin(whatsapp)!
+        session.finish(request, process: whatsapp, success: true)
+        session.observeWindows([], for: whatsapp)
+        session.observeWindows([12], for: whatsapp)
+        session.observeWindows(nil, for: whatsapp)
+        XCTAssertTrue(session.allows(whatsapp))
+        session.observeWindows([], for: whatsapp)
+        session.observeWindows([12], for: whatsapp)
+        XCTAssertNotNil(session.begin(whatsapp))
+    }
+
+    func testReplacementBetweenPollsRequiresPromptButExtraWindowDoesNot() {
+        var session = LockSession()
+        let request = session.begin(whatsapp)!
+        session.finish(request, process: whatsapp, success: true)
+        session.observeWindows([1], for: whatsapp)
+        session.observeWindows([1, 2], for: whatsapp)
+        session.observeWindows([2], for: whatsapp)
+        XCTAssertTrue(session.allows(whatsapp))
+        session.observeWindows([3], for: whatsapp)
+        XCTAssertNotNil(session.begin(whatsapp))
+    }
+
+    func testRelaunchBeforeOldTerminationNotification() {
+        var session = LockSession()
+        let request = session.begin(whatsapp)!
+        session.finish(request, process: whatsapp, success: true)
+        let fresh = session.begin(other)!
+        session.revoke(whatsapp)
+        XCTAssertTrue(session.finish(fresh, process: other, success: true))
+    }
 }

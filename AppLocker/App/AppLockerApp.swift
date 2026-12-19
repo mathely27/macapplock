@@ -33,7 +33,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func setupMenu() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.image = NSImage(systemSymbolName: "lock.shield.fill", accessibilityDescription: "AppLocker")
-        item.button?.toolTip = "AppLocker — background protection is running"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        item.button?.toolTip = "AppLocker \(version) — background protection is running"
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: "Open AppLocker", action: #selector(showMainWindow), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Close AppLocker — Keep Protecting", action: #selector(closeDashboard), keyEquivalent: "q"))

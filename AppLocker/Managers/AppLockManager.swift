@@ -136,14 +136,21 @@ final class AppLockManager: ObservableObject {
                 }
             })
         }
-        observers.append(center.addObserver(forName: NSWorkspace.didDeactivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
-            MainActor.assumeIsolated {
-                guard let self, let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                      self.isProtected(app), self.session.allows(self.identity(app)) else { return }
-                self.session.revoke(self.identity(app))
-                if !app.isActive { app.hide() }
-            }
-        })
+        for name in [NSWorkspace.didDeactivateApplicationNotification, NSWorkspace.didHideApplicationNotification] {
+            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                MainActor.assumeIsolated {
+                    guard let self, let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                          self.isProtected(app), self.session.allows(self.identity(app)) else { return }
+                    self.session.leaveForeground(self.identity(app))
+                    if app.isActive && !app.isHidden {
+                        // A fast reopen may already be frontmost when this event arrives.
+                        self.intercept(app, explicitOpen: true)
+                    } else if !app.isHidden {
+                        app.hide()
+                    }
+                }
+            })
+        }
         observers.append(center.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] note in
             MainActor.assumeIsolated {
                 guard let self, let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
@@ -230,8 +237,15 @@ final class AppLockManager: ObservableObject {
     private func intercept(_ app: NSRunningApplication, explicitOpen: Bool = false) {
         guard isMonitoring, sessionIsActive, app.isActive, !app.isHidden, !app.isTerminated, isProtected(app) else { return }
         let process = identity(app)
-        guard !session.allows(process) else { return }
-        if !explicitOpen && !WindowVisibility.shouldIntercept(explicitOpen: false,
+        if let pendingApp, pendingApp.isTerminated {
+            cancelPendingAuthentication()
+        }
+        if session.allows(process) {
+            session.updateFocus(process, active: true)
+            let ids = visibleWindowIDs(of: app)
+            session.observeWindows(ids, for: process)
+            guard !session.allows(process), ids?.isEmpty == false else { return }
+        } else if !explicitOpen && !WindowVisibility.shouldIntercept(explicitOpen: false,
             accessibilityWindowCount: usableWindows(of: app)?.count,
             visibleWindowCount: visibleWindowIDs(of: app)?.count) { return }
         // Keep every protected app hidden while an authentication is pending.
@@ -248,11 +262,12 @@ final class AppLockManager: ObservableObject {
         NSApp.activate(ignoringOtherApps: true)
         // Let the native authentication prompt present after the target is hidden.
         DispatchQueue.main.async { [weak self, weak app] in
-            guard let self, let app,
-                  self.isMonitoring, self.sessionIsActive,
-                  !app.isTerminated, self.isProtected(app),
-                  self.session.requestID == request,
-                  self.pendingApp.map({ self.identity($0) }) == process else { return }
+            guard let self, self.session.requestID == request else { return }
+            guard let app, self.isMonitoring, self.sessionIsActive,
+                  !app.isTerminated, self.isProtected(app), self.identity(app) == process else {
+                self.cancelPendingAuthentication()
+                return
+            }
             self.unlock(app, request: request, process: process)
         }
     }
@@ -291,18 +306,14 @@ final class AppLockManager: ObservableObject {
                     DispatchQueue.main.async {
                         guard let self else { return }
                         defer { (NSApp.delegate as? AppDelegate)?.restoreBackgroundModeIfNeeded() }
-                        guard self.isProtected(app) else { return }
-                        guard self.session.allows(process) else {
-                            if let opened, self.isProtected(opened) { opened.hide() }
-                            return
-                        }
+                        guard self.isProtected(app), self.session.allows(process) else { return }
                         if let error {
                             self.session.revoke(process)
                             app.hide()
                             self.statusMessage = "Could not open \(app.localizedName ?? "the app"): \(error.localizedDescription)"
                         } else if let opened, self.identity(opened) != process {
                             self.session.revoke(process)
-                            opened.hide()
+                            self.intercept(opened, explicitOpen: true)
                         }
                     }
                 }

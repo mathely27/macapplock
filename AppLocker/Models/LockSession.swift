@@ -8,7 +8,9 @@ struct ProcessIdentity: Hashable {
 
 struct LockSession {
     private var authorizedProcesses: Set<ProcessIdentity> = []
-    // Allow the asynchronous unhide/activation to finish before polling for departure.
+    private var windows: [ProcessIdentity: Set<UInt32>] = [:]
+    // Only the initial handoff may wait for activation. A departure event
+    // always revokes it immediately, including between two timer ticks.
     private var activatingUntil: [ProcessIdentity: TimeInterval] = [:]
     private var pendingProcess: ProcessIdentity?
     private(set) var requestID: UUID?
@@ -50,17 +52,37 @@ struct LockSession {
         return true
     }
 
+    // A Dock reopen can replace the last window without changing PID or focus.
+    // Empty snapshots before the first window appears are normal at launch.
+    mutating func observeWindows(_ ids: Set<UInt32>?, for process: ProcessIdentity) {
+        guard allows(process), let ids else { return }
+        if let previous = windows[process], previous.isDisjoint(with: ids) {
+            revoke(process)
+        } else if !ids.isEmpty {
+            windows[process] = ids
+        }
+    }
+
+    mutating func leaveForeground(_ process: ProcessIdentity) {
+        // Hiding the target for authentication also emits hide/deactivate.
+        // That must not cancel the in-flight request.
+        if allows(process) { revoke(process) }
+    }
+
     mutating func retainAuthorizations(for processes: Set<ProcessIdentity>) {
         authorizedProcesses.formIntersection(processes)
+        windows = windows.filter { processes.contains($0.key) }
         activatingUntil = activatingUntil.filter { processes.contains($0.key) }
     }
 
     mutating func revoke(_ process: ProcessIdentity? = nil) {
         if let process {
+            windows[process] = nil
             authorizedProcesses.remove(process)
             activatingUntil[process] = nil
             guard pendingProcess == process else { return }
         } else {
+            windows.removeAll()
             authorizedProcesses.removeAll()
             activatingUntil.removeAll()
         }
