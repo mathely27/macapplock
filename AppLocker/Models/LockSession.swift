@@ -91,7 +91,7 @@ struct LockSession {
     }
 }
 
-/// Only a successful menu authentication may initiate a foreground camera launch.
+/// Only successful authentication may initiate a foreground camera launch.
 /// Workspace activation can arrive before the openApplication completion.
 struct PhotoBoothLaunch {
     static let bundleID = "com.apple.PhotoBooth"
@@ -100,5 +100,25 @@ struct PhotoBoothLaunch {
 
     func matches(_ token: UUID?, bundleID: String?, url: URL?) -> Bool {
         token == request && bundleID == Self.bundleID && url?.standardizedFileURL == self.url.standardizedFileURL
+    }
+}
+
+/// Only the first interception of a newly started system Photo Booth can
+/// interrupt camera startup. Never restart a resumed app or a menu launch.
+struct CameraStartup {
+    let monitoringStarted: Date
+    private var lastSeen: ProcessIdentity?
+
+    init(monitoringStarted: Date = Date()) {
+        self.monitoringStarted = monitoringStarted
+    }
+
+    mutating func markRunning(_ process: ProcessIdentity) { lastSeen = process }
+
+    mutating func intercepted(_ process: ProcessIdentity, url: URL?, now: Date = Date()) -> Bool {
+        defer { lastSeen = process }
+        guard process != lastSeen, let date = process.launchedAt, date >= monitoringStarted,
+              url?.standardizedFileURL.path == "/System/Applications/Photo Booth.app" else { return false }
+        return (0...3).contains(now.timeIntervalSince(date))
     }
 }

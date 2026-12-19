@@ -24,6 +24,7 @@ final class AppLockManager: ObservableObject {
     private var menuRequest: UUID? {
         didSet { if menuRequest == nil { cameraLaunch = nil } }
     }
+    private var cameraStartup = CameraStartup()
     private var cameraLaunch: PhotoBoothLaunch?
     private var pendingApp: NSRunningApplication?
     private var windowObservers: [pid_t: AXObserver] = [:]
@@ -267,10 +268,12 @@ final class AppLockManager: ObservableObject {
         // NSRunningApplication.hide and LocalAuthentication do not depend on AX.
         guard let request = session.begin(process) else { return }
         logger.notice("Presenting lock for \(app.bundleIdentifier ?? "unknown", privacy: .public)")
+        let coldCamera = app.bundleIdentifier == PhotoBoothLaunch.bundleID
+            && cameraStartup.intercepted(process, url: app.bundleURL)
         pendingApp = app
         app.hide()
         preparePrompt(request, target: app) { [weak self] in
-            self?.unlock(app, request: request, process: process)
+            self?.unlock(app, request: request, process: process, coldCamera: coldCamera)
         }
     }
 
@@ -300,7 +303,7 @@ final class AppLockManager: ObservableObject {
         }
     }
 
-    private func unlock(_ app: NSRunningApplication, request: UUID, process: ProcessIdentity) {
+    private func unlock(_ app: NSRunningApplication, request: UUID, process: ProcessIdentity, coldCamera: Bool) {
         guard authenticationID == nil, session.requestID == request,
               pendingApp.map({ identity($0) }) == process else { return }
         logger.notice("Starting authentication for \(app.bundleIdentifier ?? "unknown", privacy: .public)")
@@ -315,6 +318,17 @@ final class AppLockManager: ObservableObject {
             }
             guard self.session.finish(request, process: process, success: true) else { return }
             self.pendingApp = nil
+            // Only restart a new instance we hid during its first launch.
+            // Never force quit, and never terminate on cancellation.
+            if coldCamera, app.isHidden, !app.isActive, self.identity(app) == process,
+               let url = app.bundleURL,
+               let item = self.protectedApps.first(where: { $0.bundleIdentifier == PhotoBoothLaunch.bundleID && $0.isEnabled }) {
+                self.session.revoke(process)
+                self.menuRequest = request
+                let requested = app.terminate()
+                self.waitForCameraExit(app, item: item, url: url, token: request, retries: requested ? 60 : 0)
+                return
+            }
             self.reveal(app, process: process)
         }
         // Start the native prompt before doing any WindowServer queries.
@@ -380,6 +394,37 @@ final class AppLockManager: ObservableObject {
         }
     }
 
+    private func waitForCameraExit(_ app: NSRunningApplication, item: ProtectedApp, url: URL,
+                                   token: UUID, retries: Int) {
+        guard menuRequest == token else { return }
+        guard isMonitoring, sessionIsActive, protectedApps.contains(item) else {
+            cancelPendingAuthentication()
+            return
+        }
+        if app.isTerminated {
+            // Start in the foreground exactly like Unlock & Open. A separate
+            // user launch during shutdown must authenticate for itself.
+            guard NSRunningApplication.runningApplications(withBundleIdentifier: item.bundleIdentifier)
+                .allSatisfy({ $0.isTerminated }) else {
+                cancelPendingAuthentication()
+                scan()
+                return
+            }
+            openAuthenticated(item, url: url, token: token)
+        } else if retries > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                self?.waitForCameraExit(app, item: item, url: url, token: token, retries: retries - 1)
+            }
+        } else {
+            // Respect a refused quit. Restore only the verified original process.
+            let process = identity(app)
+            menuRequest = nil
+            guard let request = session.begin(process),
+                  session.finish(request, process: process, success: true) else { return }
+            reveal(app, process: process)
+        }
+    }
+
     private func finishCameraLaunch(_ app: NSRunningApplication) {
         guard cameraLaunch?.matches(menuRequest, bundleID: app.bundleIdentifier, url: app.bundleURL) == true,
               isMonitoring, sessionIsActive, !app.isTerminated, isProtected(app) else {
@@ -388,6 +433,7 @@ final class AppLockManager: ObservableObject {
         }
         menuRequest = nil
         let process = identity(app)
+        cameraStartup.markRunning(process)
         if !session.allows(process), let request = session.begin(process) {
             session.finish(request, process: process, success: true)
         }
@@ -412,34 +458,42 @@ final class AppLockManager: ObservableObject {
                     self.cancelPendingAuthentication()
                     return
                 }
-                let config = NSWorkspace.OpenConfiguration()
-                let camera = item.bundleIdentifier == PhotoBoothLaunch.bundleID
+                self.openAuthenticated(item, url: url, token: token)
+            }
+        }
+    }
+
+    private func openAuthenticated(_ item: ProtectedApp, url: URL, token: UUID) {
+        guard menuRequest == token, isMonitoring, sessionIsActive, protectedApps.contains(item) else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+            if self?.menuRequest == token { self?.cancelPendingAuthentication() }
+        }
+        let config = NSWorkspace.OpenConfiguration()
+        let camera = item.bundleIdentifier == PhotoBoothLaunch.bundleID
+        if camera {
+            self.cameraLaunch = PhotoBoothLaunch(request: token, url: url)
+        }
+        config.activates = camera
+        config.hides = !camera
+        config.createsNewApplicationInstance = false
+        NSWorkspace.shared.openApplication(at: url, configuration: config) { [weak self] app, error in
+            DispatchQueue.main.async {
+                guard let self, self.menuRequest == token else { return }
+                guard error == nil, let app, !app.isTerminated, self.sessionIsActive,
+                      app.bundleIdentifier == item.bundleIdentifier, self.isProtected(app) else {
+                    self.cancelPendingAuthentication()
+                    return
+                }
                 if camera {
-                    self.cameraLaunch = PhotoBoothLaunch(request: token, url: url)
+                    self.finishCameraLaunch(app)
+                    return
                 }
-                config.activates = camera
-                config.hides = !camera
-                config.createsNewApplicationInstance = false
-                NSWorkspace.shared.openApplication(at: url, configuration: config) { [weak self] app, error in
-                    DispatchQueue.main.async {
-                        guard let self, self.menuRequest == token else { return }
-                        guard error == nil, let app, !app.isTerminated, self.sessionIsActive,
-                              app.bundleIdentifier == item.bundleIdentifier, self.isProtected(app) else {
-                            self.cancelPendingAuthentication()
-                            return
-                        }
-                        if camera {
-                            self.finishCameraLaunch(app)
-                            return
-                        }
-                        let process = self.identity(app)
-                        self.menuRequest = nil
-                        self.session.revoke(process)
-                        guard let request = self.session.begin(process),
-                              self.session.finish(request, process: process, success: true) else { return }
-                        self.reveal(app, process: process)
-                    }
-                }
+                let process = self.identity(app)
+                self.menuRequest = nil
+                self.session.revoke(process)
+                guard let request = self.session.begin(process),
+                      self.session.finish(request, process: process, success: true) else { return }
+                self.reveal(app, process: process)
             }
         }
     }

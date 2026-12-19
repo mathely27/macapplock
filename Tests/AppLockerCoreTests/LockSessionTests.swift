@@ -155,3 +155,24 @@ final class PhotoBoothLaunchTests: XCTestCase {
         XCTAssertFalse(launch.matches(UUID(), bundleID: "com.apple.PhotoBooth", url: url))
     }
 }
+
+final class CameraStartupTests: XCTestCase {
+    let now = Date()
+    let url = URL(fileURLWithPath: "/System/Applications/Photo Booth.app")
+    func testOnlyFirstInterceptionCanRestart() {
+        var camera = CameraStartup(monitoringStarted: now)
+        let process = ProcessIdentity(pid: 1, launchedAt: now)
+        XCTAssertTrue(camera.intercepted(process, url: url, now: now))
+        XCTAssertFalse(camera.intercepted(process, url: url, now: now))
+        let replacement = ProcessIdentity(pid: 2, launchedAt: now)
+        camera.markRunning(replacement)
+        XCTAssertFalse(camera.intercepted(replacement, url: url, now: now))
+    }
+    func testOlderUnknownOrNonSystemAppsCannotRestart() {
+        var camera = CameraStartup(monitoringStarted: now)
+        XCTAssertFalse(camera.intercepted(.init(pid: 1, launchedAt: nil), url: url, now: now))
+        XCTAssertFalse(camera.intercepted(.init(pid: 2, launchedAt: now.addingTimeInterval(-1)), url: url, now: now))
+        XCTAssertFalse(camera.intercepted(.init(pid: 3, launchedAt: now), url: url, now: now.addingTimeInterval(4)))
+        XCTAssertFalse(camera.intercepted(.init(pid: 4, launchedAt: now), url: URL(fileURLWithPath: "/tmp/Photo Booth.app"), now: now))
+    }
+}
