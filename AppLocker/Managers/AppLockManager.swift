@@ -22,14 +22,8 @@ final class AppLockManager: ObservableObject {
     private var context: LAContext?
     private var authenticationID: UUID?
     private var pendingApp: NSRunningApplication?
-    private var shieldWindows: [NSWindow] = []
     private var windowObservers: [pid_t: AXObserver] = [:]
-    private var watchedWindows: [pid_t: [AXUIElement]] = [:]
-    private var authorizedWindows: [AXUIElement] = []
-    private var activationDeadline: Date?
     private var sessionIsActive = true
-    private var authorizedWindowIDs: Set<CGWindowID> = []
-    private var lastDiagnostic: String?
     private var requestedAccessibilityPrompt = false
     private let logger = Logger(subsystem: "com.applock.AppLocker", category: "Protection")
 
@@ -99,7 +93,7 @@ final class AppLockManager: ObservableObject {
             guard let self, success else { return }
             self.protectedApps.removeAll { $0.id == id }
             self.saveApps()
-            self.session.revoke()
+            self.protectionChanged(for: app.bundleIdentifier)
         }
     }
 
@@ -110,11 +104,17 @@ final class AppLockManager: ObservableObject {
                   let index = self.protectedApps.firstIndex(where: { $0.id == id }) else { return }
             self.protectedApps[index].isEnabled = !app.isEnabled
             self.saveApps()
-            self.session.revoke()
-            self.scan()
+            self.protectionChanged(for: app.bundleIdentifier)
         }
         if app.isEnabled { authenticate(reason: "Disable protection for \(app.name)", completion: change) }
         else { change(true) }
+    }
+
+    private func protectionChanged(for bundleIdentifier: String) {
+        if pendingApp?.bundleIdentifier == bundleIdentifier {
+            cancelPendingAuthentication()
+        }
+        scan()
     }
 
     var hasActiveProtection: Bool { protectedApps.contains { $0.isEnabled } }
@@ -129,29 +129,21 @@ final class AppLockManager: ObservableObject {
             observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
                 MainActor.assumeIsolated {
                     guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-                    if name == NSWorkspace.didActivateApplicationNotification,
-                       let self, self.session.allows(self.identity(app)) {
-                        self.activationDeadline = nil
-                    }
                     self?.watchWindows(of: app)
-                    if name != NSWorkspace.didLaunchApplicationNotification || app.isActive {
+                    if app.isActive && !app.isHidden {
                         self?.intercept(app, explicitOpen: true)
                     }
                 }
             })
         }
-        for name in [NSWorkspace.didDeactivateApplicationNotification, NSWorkspace.didHideApplicationNotification] {
-            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
-                MainActor.assumeIsolated {
-                    guard let self,
-                          let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                          self.pendingApp == nil else { return }
-                    let process = self.identity(app)
-                    if self.session.process == process { self.activationDeadline = nil }
-                    self.session.revoke(process)
-                }
-            })
-        }
+        observers.append(center.addObserver(forName: NSWorkspace.didDeactivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            MainActor.assumeIsolated {
+                guard let self, let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      self.isProtected(app), self.session.allows(self.identity(app)) else { return }
+                self.session.revoke(self.identity(app))
+                if !app.isActive { app.hide() }
+            }
+        })
         observers.append(center.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] note in
             MainActor.assumeIsolated {
                 guard let self, let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
@@ -222,87 +214,39 @@ final class AppLockManager: ObservableObject {
         for pid in Array(windowObservers.keys) where !pids.contains(pid) { removeWindowObserver(pid) }
         for app in apps { watchWindows(of: app) }
 
-        if let deadline = activationDeadline {
-            if let front = NSWorkspace.shared.frontmostApplication, session.allows(identity(front)), front.isActive {
-                activationDeadline = nil
-            } else if Date() >= deadline {
-                activationDeadline = nil
-                session.revoke()
-            }
+        session.retainAuthorizations(for: Set(apps.map(identity)))
+        if let pendingApp, pendingApp.isTerminated || !isProtected(pendingApp) {
+            cancelPendingAuthentication()
         }
-        if let process = session.process, session.isAuthorized, activationDeadline == nil {
-            if let app = apps.first(where: { identity($0) == process }) {
-                let visible = visibleWindowIDs(of: app)
-                let previousWindowsGone = !authorizedWindowIDs.isEmpty && visible.map { authorizedWindowIDs.isDisjoint(with: $0) } == true
-                if !app.isActive || app.isHidden || previousWindowsGone ||
-                    !WindowVisibility.shouldIntercept(explicitOpen: false,
-                        accessibilityWindowCount: usableWindows(of: app)?.count,
-                        visibleWindowCount: visible?.count) {
-                    session.revoke(process)
-                    authorizedWindows = []
-                    authorizedWindowIDs = []
-                } else if let visible, !visible.isEmpty {
-                    authorizedWindowIDs = visible
-                }
-            } else { session.revoke(process) }
+        for app in apps {
+            if session.updateFocus(identity(app), active: app.isActive && !app.isHidden) {
+                app.hide()
+            }
         }
         // Background launches stay locked without stealing focus or killing unsaved work.
         if let front = NSWorkspace.shared.frontmostApplication { intercept(front) }
     }
 
     private func intercept(_ app: NSRunningApplication, explicitOpen: Bool = false) {
-        guard isMonitoring, sessionIsActive, !app.isTerminated, isProtected(app) else { return }
+        guard isMonitoring, sessionIsActive, app.isActive, !app.isHidden, !app.isTerminated, isProtected(app) else { return }
         let process = identity(app)
         guard !session.allows(process) else { return }
-        let axCount = usableWindows(of: app)?.count
-        let visibleCount = visibleWindowIDs(of: app)?.count
-        let shouldIntercept = WindowVisibility.shouldIntercept(explicitOpen: explicitOpen,
-            accessibilityWindowCount: axCount, visibleWindowCount: visibleCount)
-        let diagnostic = "bundle=\(app.bundleIdentifier ?? "unknown") AX=\(axCount.map(String.init) ?? "unknown") visible=\(visibleCount.map(String.init) ?? "unknown") explicit=\(explicitOpen) intercept=\(shouldIntercept)"
-        if diagnostic != lastDiagnostic {
-            logger.notice("\(diagnostic, privacy: .public)")
-            lastDiagnostic = diagnostic
-        }
-        guard shouldIntercept else { return }
-        // A pending prompt never gives any other app a free pass.
-        if let pending = pendingApp {
-            app.hide()
-            // Native authentication owns focus while it is running. Repeated
-            // workspace events must not raise our shield over its Touch ID dialog.
-            if authenticationID != nil { return }
-            if identity(pending) == process {
-                bringLockToFront()
-                return
-            }
-            // A click on another protected app switches the visible lock target;
-            // neither process is authorized by this change.
-            guard explicitOpen else { return }
-            cancelPendingAuthentication()
-        } else if authenticationID != nil {
+        if !explicitOpen && !WindowVisibility.shouldIntercept(explicitOpen: false,
+            accessibilityWindowCount: usableWindows(of: app)?.count,
+            visibleWindowCount: visibleWindowIDs(of: app)?.count) { return }
+        // Keep every protected app hidden while an authentication is pending.
+        if pendingApp != nil || authenticationID != nil {
             app.hide()
             return
         }
-        guard hasAccessibilityPermission else {
-            app.hide()
-            NSApp.activate(ignoringOtherApps: true)
-            statusMessage = "Enable AppLocker in System Settings → Privacy & Security → Accessibility before unlocking protected apps."
-            (NSApp.delegate as? AppDelegate)?.showMainWindow()
-            return
-        }
+        // NSRunningApplication.hide and LocalAuthentication do not depend on AX.
         guard let request = session.begin(process) else { return }
         logger.notice("Presenting lock for \(app.bundleIdentifier ?? "unknown", privacy: .public)")
         pendingApp = app
-        activationDeadline = nil
         app.hide()
         NSApp.setActivationPolicy(.regular)
-        showShield(for: app.localizedName ?? "this app", unlock: { [weak self, weak app] in
-            guard let self, let app, self.session.requestID == request else { return }
-            self.unlock(app, request: request, process: process)
-        }, cancel: { [weak self] in
-            self?.cancelPendingAuthentication()
-        })
-        // Start once, after AppKit has presented the lock and activated the guard.
-        // Cancellation/failure leaves the button available for an explicit retry.
+        NSApp.activate(ignoringOtherApps: true)
+        // Let the native authentication prompt present after the target is hidden.
         DispatchQueue.main.async { [weak self, weak app] in
             guard let self, let app,
                   self.isMonitoring, self.sessionIsActive,
@@ -322,17 +266,21 @@ final class AppLockManager: ObservableObject {
             let accepted = success && self.isMonitoring && self.sessionIsActive && !app.isTerminated && self.isProtected(app)
             self.logger.notice("Authentication completed accepted=\(accepted)")
             if !accepted {
-                // Keep a visible lock screen after cancel or failure. No prompt loop.
-                app.hide()
+                // Leave the app locked. Clicking it again starts a fresh prompt.
+                self.cancelPendingAuthentication()
                 return
             }
             guard self.session.finish(request, process: process, success: true) else { return }
             self.pendingApp = nil
-            self.authorizedWindows = self.usableWindows(of: app) ?? []
-            self.authorizedWindowIDs = self.visibleWindowIDs(of: app) ?? []
-            self.activationDeadline = Date().addingTimeInterval(3)
-            self.dismissShield()
+            let hasExistingWindow = app.bundleIdentifier == "com.apple.PhotoBooth"
+                || self.applicationWindows(of: app)?.isEmpty == false
             app.unhide()
+            // Activate existing windows directly. Use Launch Services when the
+            // app still needs to create a window or direct activation fails.
+            if hasExistingWindow, app.activate(options: [.activateIgnoringOtherApps]) {
+                (NSApp.delegate as? AppDelegate)?.restoreBackgroundModeIfNeeded()
+                return
+            }
             // activate() can return false during an asynchronous handoff.
             // Reopen the existing process through Launch Services instead.
             if let url = app.bundleURL {
@@ -342,21 +290,20 @@ final class AppLockManager: ObservableObject {
                 NSWorkspace.shared.openApplication(at: url, configuration: configuration) { [weak self] opened, error in
                     DispatchQueue.main.async {
                         guard let self else { return }
+                        defer { (NSApp.delegate as? AppDelegate)?.restoreBackgroundModeIfNeeded() }
+                        guard self.isProtected(app) else { return }
                         guard self.session.allows(process) else {
-                            opened?.hide()
+                            if let opened, self.isProtected(opened) { opened.hide() }
                             return
                         }
                         if let error {
                             self.session.revoke(process)
-                            self.activationDeadline = nil
                             app.hide()
                             self.statusMessage = "Could not open \(app.localizedName ?? "the app"): \(error.localizedDescription)"
                         } else if let opened, self.identity(opened) != process {
                             self.session.revoke(process)
-                            self.activationDeadline = nil
                             opened.hide()
                         }
-                        (NSApp.delegate as? AppDelegate)?.restoreBackgroundModeIfNeeded()
                     }
                 }
             } else {
@@ -377,6 +324,13 @@ final class AppLockManager: ObservableObject {
         authenticationID = id
         let context = LAContext()
         self.context = context
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in
+            guard let self, self.authenticationID == id else { return }
+            self.authenticationID = nil
+            self.context?.invalidate()
+            self.context = nil
+            completion(false)
+        }
         context.localizedCancelTitle = "Cancel"
         context.touchIDAuthenticationAllowableReuseDuration = 0
         var error: NSError?
@@ -401,11 +355,11 @@ final class AppLockManager: ObservableObject {
         authenticationID = nil
         context?.invalidate()
         context = nil
-        pendingApp?.hide()
+        if let pendingApp {
+            if isProtected(pendingApp) { pendingApp.hide() }
+            session.revoke()
+        }
         pendingApp = nil
-        activationDeadline = nil
-        session.revoke()
-        dismissShield()
         (NSApp.delegate as? AppDelegate)?.restoreBackgroundModeIfNeeded()
     }
 
@@ -423,14 +377,18 @@ final class AppLockManager: ObservableObject {
         })
     }
 
-    private func usableWindows(of app: NSRunningApplication) -> [AXUIElement]? {
+    private func applicationWindows(of app: NSRunningApplication) -> [AXUIElement]? {
         guard hasAccessibilityPermission else { return nil }
         let element = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(element, 0.1)
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXWindowsAttribute as CFString, &value) == .success,
               let windows = value as? [AXUIElement] else { return nil }
-        return windows.filter { window in
+        return windows
+    }
+
+    private func usableWindows(of app: NSRunningApplication) -> [AXUIElement]? {
+        applicationWindows(of: app)?.filter { window in
             var minimized: CFTypeRef?
             AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &minimized)
             return (minimized as? Bool) != true
@@ -440,105 +398,27 @@ final class AppLockManager: ObservableObject {
     private func watchWindows(of app: NSRunningApplication) {
         guard hasAccessibilityPermission, isProtected(app), !app.isTerminated else { return }
         let pid = app.processIdentifier
-        if windowObservers[pid] == nil {
-            var observer: AXObserver?
-            let result = AXObserverCreate(pid, { _, element, notification, refcon in
-                guard let refcon else { return }
-                let manager = Unmanaged<AppLockManager>.fromOpaque(refcon).takeUnretainedValue()
-                MainActor.assumeIsolated { manager.windowChanged(element, notification: notification as String) }
-            }, &observer)
-            guard result == .success, let observer else { return }
-            let element = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(element, 0.1)
-            let pointer = Unmanaged.passUnretained(self).toOpaque()
-            for notification in [kAXWindowCreatedNotification, kAXApplicationActivatedNotification] {
-                AXObserverAddNotification(observer, element, notification as CFString, pointer)
-            }
-            CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
-            windowObservers[pid] = observer
+        guard windowObservers[pid] == nil else { return }
+        var observer: AXObserver?
+        let result = AXObserverCreate(pid, { _, _, _, refcon in
+            guard let refcon else { return }
+            let manager = Unmanaged<AppLockManager>.fromOpaque(refcon).takeUnretainedValue()
+            DispatchQueue.main.async { manager.scan() }
+        }, &observer)
+        guard result == .success, let observer else { return }
+        let element = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(element, 0.1)
+        let pointer = Unmanaged.passUnretained(self).toOpaque()
+        for notification in [kAXWindowCreatedNotification, kAXApplicationActivatedNotification] {
+            AXObserverAddNotification(observer, element, notification as CFString, pointer)
         }
-        guard let observer = windowObservers[pid], let windows = usableWindows(of: app) else { return }
-        let old = watchedWindows[pid] ?? []
-        for window in old where !windows.contains(where: { CFEqual($0, window) }) {
-            for name in [kAXUIElementDestroyedNotification, kAXWindowMiniaturizedNotification] {
-                AXObserverRemoveNotification(observer, window, name as CFString)
-            }
-        }
-        for window in windows where !old.contains(where: { CFEqual($0, window) }) {
-            for name in [kAXUIElementDestroyedNotification, kAXWindowMiniaturizedNotification] {
-                AXObserverAddNotification(observer, window, name as CFString, Unmanaged.passUnretained(self).toOpaque())
-            }
-        }
-        watchedWindows[pid] = windows
-        if session.allows(identity(app)) { authorizedWindows = windows }
-    }
-
-    private func windowChanged(_ element: AXUIElement, notification: String) {
-        if notification == kAXUIElementDestroyedNotification || notification == kAXWindowMiniaturizedNotification {
-            authorizedWindows.removeAll { CFEqual($0, element) }
-            if session.isAuthorized && authorizedWindows.isEmpty {
-                session.revoke()
-                activationDeadline = nil
-            }
-        }
-        // Preserve destruction before creation order even on an immediate Dock reopen.
-        DispatchQueue.main.async { [weak self] in self?.scan() }
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+        windowObservers[pid] = observer
     }
 
     private func removeWindowObserver(_ pid: pid_t) {
         if let observer = windowObservers.removeValue(forKey: pid) {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         }
-        watchedWindows.removeValue(forKey: pid)
     }
-
-    private func showShield(for name: String, unlock: @escaping () -> Void, cancel: @escaping () -> Void) {
-        dismissShield()
-        for screen in NSScreen.screens {
-            let panel = AppLockPanel(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
-            panel.level = .floating
-            panel.hidesOnDeactivate = false
-            panel.isFloatingPanel = true
-            panel.backgroundColor = .windowBackgroundColor
-            panel.isOpaque = true
-            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-            panel.contentView = NSHostingView(rootView:
-                VStack(spacing: 16) {
-                    Image(systemName: "lock.shield.fill").font(.system(size: 56))
-                    Text("\(name) is locked").font(.title)
-                    Text("Authenticate before viewing this app.").foregroundColor(.secondary)
-                    Button("Unlock with Touch ID or Mac Password", action: unlock)
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
-                        .keyboardShortcut(.defaultAction)
-                    Button("Cancel", action: cancel)
-                        .keyboardShortcut(.cancelAction)
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            )
-            panel.makeKeyAndOrderFront(nil)
-            shieldWindows.append(panel)
-        }
-        bringLockToFront()
-    }
-
-    private func bringLockToFront() {
-        guard !shieldWindows.isEmpty else { return }
-        NSApp.setActivationPolicy(.regular)
-        NSApp.unhide(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        for panel in shieldWindows { panel.orderFrontRegardless() }
-        shieldWindows.first?.makeKeyAndOrderFront(nil)
-        logger.notice("Lock screen raised dashboard-independent=true")
-    }
-
-    private func dismissShield() {
-        shieldWindows.forEach { $0.orderOut(nil) }
-        shieldWindows.removeAll()
-    }
-}
-
-@MainActor
-private final class AppLockPanel: NSPanel {
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { false }
 }

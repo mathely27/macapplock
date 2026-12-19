@@ -25,10 +25,10 @@ struct ContentView: View {
                             .font(.title3)
 
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Accessibility Permission Required")
+                            Text("Optional window detection")
                                 .font(.headline)
                                 .foregroundColor(.primary)
-                            Text("Turn on AppLocker in System Settings → Accessibility. If it’s missing, use + to add the copy you run.")
+                            Text("App switching is monitored. Enable Accessibility for additional window detection.")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
@@ -56,7 +56,7 @@ struct ContentView: View {
                     Circle()
                         .fill(manager.isMonitoring ? (manager.hasAccessibilityPermission ? Color.green : Color.orange) : Color.red)
                         .frame(width: 8, height: 8)
-                    Text(manager.isMonitoring ? (manager.hasAccessibilityPermission ? "Monitoring Active" : "Setup Required — Accessibility") : "Monitoring Stopped")
+                    Text(manager.isMonitoring ? (manager.hasAccessibilityPermission ? "Monitoring Active" : "Monitoring Active — Basic window detection") : "Monitoring Stopped")
                         .font(.caption)
                         .foregroundColor(.secondary)
 
@@ -72,7 +72,7 @@ struct ContentView: View {
 
                 Divider()
 
-                Text("Protection stays on when AppLocker is closed. Apps lock again when you leave or close them.")
+                Text("Protection stays on when AppLocker is closed. Apps lock again when you switch apps, quit them or lock your Mac.")
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .padding(8)

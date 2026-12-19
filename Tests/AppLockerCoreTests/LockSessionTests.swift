@@ -5,14 +5,31 @@ final class LockSessionTests: XCTestCase {
     let whatsapp = ProcessIdentity(pid: 101, launchedAt: Date(timeIntervalSince1970: 1))
     let other = ProcessIdentity(pid: 202, launchedAt: Date(timeIntervalSince1970: 2))
 
-    func testRapidReopenSameProcessRequiresFreshAuthentication() {
+    func testQuittingRequiresFreshAuthenticationOnRelaunch() {
         var session = LockSession()
         let request = session.begin(whatsapp)!
         XCTAssertTrue(session.finish(request, process: whatsapp, success: true))
         XCTAssertTrue(session.allows(whatsapp))
-        session.revoke(whatsapp) // switch away, close last window, hide, or minimize
+        session.revoke(whatsapp)
         XCTAssertFalse(session.allows(whatsapp))
-        XCTAssertNotNil(session.begin(whatsapp)) // no 2–3 second exemption
+        let relaunched = ProcessIdentity(pid: 303, launchedAt: Date(timeIntervalSince1970: 3))
+        XCTAssertFalse(session.allows(relaunched))
+        XCTAssertNotNil(session.begin(relaunched))
+    }
+
+    func testCancelingAnotherPromptDoesNotRevokeUnrelatedProcess() {
+        var session = LockSession()
+        let first = session.begin(whatsapp)!
+        XCTAssertTrue(session.finish(first, process: whatsapp, success: true))
+        let second = session.begin(other)!
+        XCTAssertTrue(session.allows(whatsapp))
+        XCTAssertTrue(session.finish(second, process: other, success: false))
+        XCTAssertTrue(session.allows(whatsapp))
+        let retry = session.begin(other)!
+        XCTAssertTrue(session.finish(retry, process: other, success: true))
+        session.retainAuthorizations(for: [other])
+        XCTAssertFalse(session.allows(whatsapp))
+        XCTAssertTrue(session.allows(other))
     }
 
     func testDuplicateNotificationsDoNotCreateConcurrentPrompts() {
@@ -56,6 +73,24 @@ final class LockSessionTests: XCTestCase {
         let request = session.begin(whatsapp)!
         XCTAssertFalse(session.finish(request, process: other, success: true))
         XCTAssertFalse(session.allows(other))
+        XCTAssertFalse(session.allows(whatsapp))
+    }
+
+    func testSwitchAwayRelocksEvenWhenWhatsAppKeepsRunning() {
+        var session = LockSession()
+        let request = session.begin(whatsapp)!
+        session.finish(request, process: whatsapp, success: true)
+        XCTAssertFalse(session.updateFocus(whatsapp, active: false, now: 0))
+        XCTAssertFalse(session.updateFocus(whatsapp, active: true))
+        XCTAssertTrue(session.updateFocus(whatsapp, active: false))
+        XCTAssertNotNil(session.begin(whatsapp))
+    }
+
+    func testFailedActivationExpiresWithoutGrantingPermanentAccess() {
+        var session = LockSession()
+        let request = session.begin(whatsapp)!
+        session.finish(request, process: whatsapp, success: true)
+        XCTAssertTrue(session.updateFocus(whatsapp, active: false, now: .infinity))
         XCTAssertFalse(session.allows(whatsapp))
     }
 }
