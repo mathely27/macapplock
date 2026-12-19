@@ -270,41 +270,17 @@ final class AppLockManager: ObservableObject {
     private func preparePrompt(_ request: UUID, target: NSRunningApplication?, present: @escaping () -> Void) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
-        var gate = PromptReadiness()
-        var attempts = 0
-        func poll() {
-            guard session.requestID == request || menuRequest == request else { return }
-            guard isMonitoring, sessionIsActive,
-                  target.map({ !$0.isTerminated && isProtected($0) }) ?? true else {
-                cancelPendingAuthentication()
+        // A windowless AppLocker may never report isActive. Let macOS present
+        // authentication on the next main-loop turn regardless of focus.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.session.requestID == request || self.menuRequest == request else { return }
+            guard self.isMonitoring, self.sessionIsActive,
+                  target.map({ !$0.isTerminated && self.isProtected($0) && self.pendingApp == $0 }) ?? true else {
+                self.cancelPendingAuthentication()
                 return
             }
-            let visible = target.flatMap { visibleWindowIDs(of: $0)?.count }
-            let hidden = target?.isHidden ?? true
-            if let target, !hidden || (visible ?? 0) > 0 {
-                target.hide()
-                if attempts == 5 && hasAccessibilityPermission {
-                    let element = AXUIElementCreateApplication(target.processIdentifier)
-                    AXUIElementSetMessagingTimeout(element, 0.1)
-                    AXUIElementSetAttributeValue(element, kAXHiddenAttribute as CFString, kCFBooleanTrue)
-                }
-            }
-            if gate.check(hidden: hidden, visibleWindows: visible, active: NSApp.isActive) {
-                present()
-                return
-            }
-            if attempts == 5 && !NSApp.isActive {
-                NSApp.activate(ignoringOtherApps: true)
-            }
-            guard attempts < 80 else {
-                statusMessage = "Could not focus the unlock prompt. Try again from the AppLocker menu."
-                cancelPendingAuthentication()
-                return
-            }
-            attempts += 1
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { poll() }
+            present()
         }
-        DispatchQueue.main.async { poll() }
     }
 
     // The authentication UI can take focus while a launching app creates more
@@ -320,7 +296,6 @@ final class AppLockManager: ObservableObject {
     private func unlock(_ app: NSRunningApplication, request: UUID, process: ProcessIdentity) {
         guard authenticationID == nil, session.requestID == request,
               pendingApp.map({ identity($0) }) == process else { return }
-        keepHidden(app, request: request)
         logger.notice("Starting authentication for \(app.bundleIdentifier ?? "unknown", privacy: .public)")
         authenticate(reason: "Unlock \(app.localizedName ?? "protected app")") { [weak self, weak app] success in
             guard let self, let app, self.session.requestID == request else { return }
@@ -335,6 +310,8 @@ final class AppLockManager: ObservableObject {
             self.pendingApp = nil
             self.reveal(app, process: process)
         }
+        // Start the native prompt before doing any WindowServer queries.
+        keepHidden(app, request: request)
     }
 
     private func reveal(_ app: NSRunningApplication, process: ProcessIdentity) {

@@ -9,14 +9,3 @@ struct WindowVisibility {
         return false
     }
 }
-
-/// Wait for a stable foreground handoff before asking macOS to present Touch ID.
-struct PromptReadiness {
-    private var wasReady = false
-
-    mutating func check(hidden: Bool, visibleWindows: Int?, active: Bool) -> Bool {
-        let ready = hidden && (visibleWindows ?? 0) == 0 && active
-        defer { wasReady = ready }
-        return ready && wasReady
-    }
-}
