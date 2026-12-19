@@ -103,22 +103,13 @@ struct PhotoBoothLaunch {
     }
 }
 
-/// Only the first interception of a newly started system Photo Booth can
-/// interrupt camera startup. Never restart a resumed app or a menu launch.
-struct CameraStartup {
-    let monitoringStarted: Date
-    private var lastSeen: ProcessIdentity?
+enum CameraResume {
+    case none, activate, restoreHidden
 
-    init(monitoringStarted: Date = Date()) {
-        self.monitoringStarted = monitoringStarted
-    }
-
-    mutating func markRunning(_ process: ProcessIdentity) { lastSeen = process }
-
-    mutating func intercepted(_ process: ProcessIdentity, url: URL?, now: Date = Date()) -> Bool {
-        defer { lastSeen = process }
-        guard process != lastSeen, let date = process.launchedAt, date >= monitoringStarted,
-              url?.standardizedFileURL.path == "/System/Applications/Photo Booth.app" else { return false }
-        return (0...3).contains(now.timeIntervalSince(date))
+    static func action(authorized: Bool, active: Bool, hidden: Bool,
+                       attempted: Bool = false) -> CameraResume {
+        guard authorized, !active || hidden else { return .none }
+        if attempted { return hidden ? .restoreHidden : .none }
+        return .activate
     }
 }
