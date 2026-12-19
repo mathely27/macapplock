@@ -21,7 +21,10 @@ final class AppLockManager: ObservableObject {
     private var session = LockSession()
     private var context: LAContext?
     private var authenticationID: UUID?
-    private var menuRequest: UUID?
+    private var menuRequest: UUID? {
+        didSet { if menuRequest == nil { cameraLaunch = nil } }
+    }
+    private var cameraLaunch: PhotoBoothLaunch?
     private var pendingApp: NSRunningApplication?
     private var windowObservers: [pid_t: AXObserver] = [:]
     private var sessionIsActive = true
@@ -244,6 +247,10 @@ final class AppLockManager: ObservableObject {
         if let pendingApp, pendingApp.isTerminated {
             cancelPendingAuthentication()
         }
+        if cameraLaunch?.matches(menuRequest, bundleID: app.bundleIdentifier, url: app.bundleURL) == true {
+            finishCameraLaunch(app)
+            return
+        }
         if session.allows(process) {
             session.updateFocus(process, active: true)
             let ids = visibleWindowIDs(of: app)
@@ -315,15 +322,37 @@ final class AppLockManager: ObservableObject {
     }
 
     private func reveal(_ app: NSRunningApplication, process: ProcessIdentity) {
-        let hasExistingWindow = app.bundleIdentifier == "com.apple.PhotoBooth"
-            || self.applicationWindows(of: app)?.isEmpty == false
+        if app.bundleIdentifier == PhotoBoothLaunch.bundleID {
+            // A hidden Photo Booth may still be initializing its camera. Send one
+            // normal reopen event instead of unhide + activate during launch.
+            reopenCamera(app, process: process, retries: 30)
+            return
+        }
+        let hasExistingWindow = self.applicationWindows(of: app)?.isEmpty == false
         app.unhide()
-        // Activate existing windows directly. Use Launch Services when the
-        // app still needs to create a window or direct activation fails.
         if hasExistingWindow, app.activate(options: [.activateIgnoringOtherApps]) {
             (NSApp.delegate as? AppDelegate)?.restoreBackgroundModeIfNeeded()
             return
         }
+        reopen(app, process: process)
+    }
+
+    private func reopenCamera(_ app: NSRunningApplication, process: ProcessIdentity, retries: Int) {
+        guard isMonitoring, sessionIsActive, !app.isTerminated, identity(app) == process,
+              isProtected(app), session.allows(process) else {
+            (NSApp.delegate as? AppDelegate)?.restoreBackgroundModeIfNeeded()
+            return
+        }
+        if !app.isFinishedLaunching && retries > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                self?.reopenCamera(app, process: process, retries: retries - 1)
+            }
+            return
+        }
+        reopen(app, process: process)
+    }
+
+    private func reopen(_ app: NSRunningApplication, process: ProcessIdentity) {
         // activate() can return false during an asynchronous handoff.
         // Reopen the existing process through Launch Services instead.
         if let url = app.bundleURL {
@@ -351,6 +380,20 @@ final class AppLockManager: ObservableObject {
         }
     }
 
+    private func finishCameraLaunch(_ app: NSRunningApplication) {
+        guard cameraLaunch?.matches(menuRequest, bundleID: app.bundleIdentifier, url: app.bundleURL) == true,
+              isMonitoring, sessionIsActive, !app.isTerminated, isProtected(app) else {
+            cancelPendingAuthentication()
+            return
+        }
+        menuRequest = nil
+        let process = identity(app)
+        if !session.allows(process), let request = session.begin(process) {
+            session.finish(request, process: process, success: true)
+        }
+        (NSApp.delegate as? AppDelegate)?.restoreBackgroundModeIfNeeded()
+    }
+
     // This path authenticates before launching, so even the first frame of a
     // cold launch cannot precede the password prompt.
     func openFromMenu(_ item: ProtectedApp) {
@@ -370,8 +413,12 @@ final class AppLockManager: ObservableObject {
                     return
                 }
                 let config = NSWorkspace.OpenConfiguration()
-                config.activates = false
-                config.hides = true
+                let camera = item.bundleIdentifier == PhotoBoothLaunch.bundleID
+                if camera {
+                    self.cameraLaunch = PhotoBoothLaunch(request: token, url: url)
+                }
+                config.activates = camera
+                config.hides = !camera
                 config.createsNewApplicationInstance = false
                 NSWorkspace.shared.openApplication(at: url, configuration: config) { [weak self] app, error in
                     DispatchQueue.main.async {
@@ -379,6 +426,10 @@ final class AppLockManager: ObservableObject {
                         guard error == nil, let app, !app.isTerminated, self.sessionIsActive,
                               app.bundleIdentifier == item.bundleIdentifier, self.isProtected(app) else {
                             self.cancelPendingAuthentication()
+                            return
+                        }
+                        if camera {
+                            self.finishCameraLaunch(app)
                             return
                         }
                         let process = self.identity(app)

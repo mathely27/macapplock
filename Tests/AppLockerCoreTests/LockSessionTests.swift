@@ -139,3 +139,19 @@ final class LockSessionTests: XCTestCase {
         XCTAssertTrue(session.finish(fresh, process: other, success: true))
     }
 }
+
+final class PhotoBoothLaunchTests: XCTestCase {
+    let token = UUID()
+    let url = URL(fileURLWithPath: "/System/Applications/Photo Booth.app")
+    func testOnlyAuthenticatedPhotoBoothMatches() {
+        let launch = PhotoBoothLaunch(request: token, url: url)
+        XCTAssertTrue(launch.matches(token, bundleID: "com.apple.PhotoBooth", url: url))
+        XCTAssertFalse(launch.matches(token, bundleID: "net.whatsapp.WhatsApp", url: url))
+        XCTAssertFalse(launch.matches(token, bundleID: "com.apple.PhotoBooth", url: URL(fileURLWithPath: "/tmp/Other.app")))
+    }
+    func testCancelledOrReplacedRequestCannotAuthorizeCamera() {
+        let launch = PhotoBoothLaunch(request: token, url: url)
+        XCTAssertFalse(launch.matches(nil, bundleID: "com.apple.PhotoBooth", url: url))
+        XCTAssertFalse(launch.matches(UUID(), bundleID: "com.apple.PhotoBooth", url: url))
+    }
+}

@@ -90,3 +90,15 @@ struct LockSession {
         requestID = nil
     }
 }
+
+/// Only a successful menu authentication may initiate a foreground camera launch.
+/// Workspace activation can arrive before the openApplication completion.
+struct PhotoBoothLaunch {
+    static let bundleID = "com.apple.PhotoBooth"
+    let request: UUID
+    let url: URL
+
+    func matches(_ token: UUID?, bundleID: String?, url: URL?) -> Bool {
+        token == request && bundleID == Self.bundleID && url?.standardizedFileURL == self.url.standardizedFileURL
+    }
+}
