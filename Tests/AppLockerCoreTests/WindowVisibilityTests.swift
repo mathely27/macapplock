@@ -18,3 +18,22 @@ final class WindowVisibilityTests: XCTestCase {
         XCTAssertTrue(WindowVisibility.shouldIntercept(explicitOpen: false, accessibilityWindowCount: 1, visibleWindowCount: 0))
     }
 }
+
+final class PromptReadinessTests: XCTestCase {
+    func testWaitsForWindowToDisappearAndFocusToSettle() {
+        var gate = PromptReadiness()
+        XCTAssertFalse(gate.check(hidden: false, visibleWindows: 0, active: true))
+        XCTAssertFalse(gate.check(hidden: true, visibleWindows: 1, active: true))
+        XCTAssertFalse(gate.check(hidden: true, visibleWindows: 0, active: false))
+        XCTAssertFalse(gate.check(hidden: true, visibleWindows: 0, active: true))
+        XCTAssertTrue(gate.check(hidden: true, visibleWindows: 0, active: true))
+    }
+
+    func testLateWindowResetsReadinessEvenWithoutAccessibility() {
+        var gate = PromptReadiness()
+        XCTAssertFalse(gate.check(hidden: true, visibleWindows: nil, active: true))
+        XCTAssertFalse(gate.check(hidden: true, visibleWindows: 1, active: true))
+        XCTAssertFalse(gate.check(hidden: true, visibleWindows: nil, active: true))
+        XCTAssertTrue(gate.check(hidden: true, visibleWindows: nil, active: true))
+    }
+}

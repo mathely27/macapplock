@@ -21,6 +21,7 @@ final class AppLockManager: ObservableObject {
     private var session = LockSession()
     private var context: LAContext?
     private var authenticationID: UUID?
+    private var menuRequest: UUID?
     private var pendingApp: NSRunningApplication?
     private var windowObservers: [pid_t: AXObserver] = [:]
     private var sessionIsActive = true
@@ -41,7 +42,7 @@ final class AppLockManager: ObservableObject {
         DispatchQueue.main.async { [weak self] in self?.startMonitoring() }
     }
 
-    var isPresentingLock: Bool { pendingApp != nil }
+    var isPresentingLock: Bool { pendingApp != nil || menuRequest != nil }
 
     private func identity(_ app: NSRunningApplication) -> ProcessIdentity {
         ProcessIdentity(pid: app.processIdentifier, launchedAt: app.launchDate)
@@ -129,10 +130,13 @@ final class AppLockManager: ObservableObject {
             observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
                 MainActor.assumeIsolated {
                     guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-                    self?.watchWindows(of: app)
+                    // Hide immediately. AX registration can block while an app launches.
                     if app.isActive && !app.isHidden {
                         self?.intercept(app, explicitOpen: true)
+                    } else if self?.pendingApp == app && !app.isHidden {
+                        app.hide()
                     }
+                    self?.watchWindows(of: app)
                 }
             })
         }
@@ -249,7 +253,7 @@ final class AppLockManager: ObservableObject {
             accessibilityWindowCount: usableWindows(of: app)?.count,
             visibleWindowCount: visibleWindowIDs(of: app)?.count) { return }
         // Keep every protected app hidden while an authentication is pending.
-        if pendingApp != nil || authenticationID != nil {
+        if isPresentingLock || authenticationID != nil {
             app.hide()
             return
         }
@@ -258,23 +262,65 @@ final class AppLockManager: ObservableObject {
         logger.notice("Presenting lock for \(app.bundleIdentifier ?? "unknown", privacy: .public)")
         pendingApp = app
         app.hide()
+        preparePrompt(request, target: app) { [weak self] in
+            self?.unlock(app, request: request, process: process)
+        }
+    }
+
+    private func preparePrompt(_ request: UUID, target: NSRunningApplication?, present: @escaping () -> Void) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
-        // Let the native authentication prompt present after the target is hidden.
-        DispatchQueue.main.async { [weak self, weak app] in
-            guard let self, self.session.requestID == request else { return }
-            guard let app, self.isMonitoring, self.sessionIsActive,
-                  !app.isTerminated, self.isProtected(app), self.identity(app) == process else {
-                self.cancelPendingAuthentication()
+        var gate = PromptReadiness()
+        var attempts = 0
+        func poll() {
+            guard session.requestID == request || menuRequest == request else { return }
+            guard isMonitoring, sessionIsActive,
+                  target.map({ !$0.isTerminated && isProtected($0) }) ?? true else {
+                cancelPendingAuthentication()
                 return
             }
-            self.unlock(app, request: request, process: process)
+            let visible = target.flatMap { visibleWindowIDs(of: $0)?.count }
+            let hidden = target?.isHidden ?? true
+            if let target, !hidden || (visible ?? 0) > 0 {
+                target.hide()
+                if attempts == 5 && hasAccessibilityPermission {
+                    let element = AXUIElementCreateApplication(target.processIdentifier)
+                    AXUIElementSetMessagingTimeout(element, 0.1)
+                    AXUIElementSetAttributeValue(element, kAXHiddenAttribute as CFString, kCFBooleanTrue)
+                }
+            }
+            if gate.check(hidden: hidden, visibleWindows: visible, active: NSApp.isActive) {
+                present()
+                return
+            }
+            if attempts == 5 && !NSApp.isActive {
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            guard attempts < 80 else {
+                statusMessage = "Could not focus the unlock prompt. Try again from the AppLocker menu."
+                cancelPendingAuthentication()
+                return
+            }
+            attempts += 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { poll() }
+        }
+        DispatchQueue.main.async { poll() }
+    }
+
+    // The authentication UI can take focus while a launching app creates more
+    // windows. Keep checking that specific process even when it isn't frontmost.
+    private func keepHidden(_ app: NSRunningApplication, request: UUID) {
+        guard session.requestID == request, pendingApp == app, !app.isTerminated else { return }
+        if !app.isHidden || (visibleWindowIDs(of: app)?.count ?? 0) > 0 { app.hide() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            self?.keepHidden(app, request: request)
         }
     }
 
     private func unlock(_ app: NSRunningApplication, request: UUID, process: ProcessIdentity) {
         guard authenticationID == nil, session.requestID == request,
               pendingApp.map({ identity($0) }) == process else { return }
+        keepHidden(app, request: request)
         logger.notice("Starting authentication for \(app.bundleIdentifier ?? "unknown", privacy: .public)")
         authenticate(reason: "Unlock \(app.localizedName ?? "protected app")") { [weak self, weak app] success in
             guard let self, let app, self.session.requestID == request else { return }
@@ -287,39 +333,85 @@ final class AppLockManager: ObservableObject {
             }
             guard self.session.finish(request, process: process, success: true) else { return }
             self.pendingApp = nil
-            let hasExistingWindow = app.bundleIdentifier == "com.apple.PhotoBooth"
-                || self.applicationWindows(of: app)?.isEmpty == false
-            app.unhide()
-            // Activate existing windows directly. Use Launch Services when the
-            // app still needs to create a window or direct activation fails.
-            if hasExistingWindow, app.activate(options: [.activateIgnoringOtherApps]) {
-                (NSApp.delegate as? AppDelegate)?.restoreBackgroundModeIfNeeded()
-                return
-            }
-            // activate() can return false during an asynchronous handoff.
-            // Reopen the existing process through Launch Services instead.
-            if let url = app.bundleURL {
-                let configuration = NSWorkspace.OpenConfiguration()
-                configuration.activates = true
-                configuration.createsNewApplicationInstance = false
-                NSWorkspace.shared.openApplication(at: url, configuration: configuration) { [weak self] opened, error in
-                    DispatchQueue.main.async {
-                        guard let self else { return }
-                        defer { (NSApp.delegate as? AppDelegate)?.restoreBackgroundModeIfNeeded() }
-                        guard self.isProtected(app), self.session.allows(process) else { return }
-                        if let error {
-                            self.session.revoke(process)
-                            app.hide()
-                            self.statusMessage = "Could not open \(app.localizedName ?? "the app"): \(error.localizedDescription)"
-                        } else if let opened, self.identity(opened) != process {
-                            self.session.revoke(process)
-                            self.intercept(opened, explicitOpen: true)
-                        }
+            self.reveal(app, process: process)
+        }
+    }
+
+    private func reveal(_ app: NSRunningApplication, process: ProcessIdentity) {
+        let hasExistingWindow = app.bundleIdentifier == "com.apple.PhotoBooth"
+            || self.applicationWindows(of: app)?.isEmpty == false
+        app.unhide()
+        // Activate existing windows directly. Use Launch Services when the
+        // app still needs to create a window or direct activation fails.
+        if hasExistingWindow, app.activate(options: [.activateIgnoringOtherApps]) {
+            (NSApp.delegate as? AppDelegate)?.restoreBackgroundModeIfNeeded()
+            return
+        }
+        // activate() can return false during an asynchronous handoff.
+        // Reopen the existing process through Launch Services instead.
+        if let url = app.bundleURL {
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.activates = true
+            configuration.createsNewApplicationInstance = false
+            NSWorkspace.shared.openApplication(at: url, configuration: configuration) { [weak self] opened, error in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    defer { (NSApp.delegate as? AppDelegate)?.restoreBackgroundModeIfNeeded() }
+                    guard self.isProtected(app), self.session.allows(process) else { return }
+                    if let error {
+                        self.session.revoke(process)
+                        app.hide()
+                        self.statusMessage = "Could not open \(app.localizedName ?? "the app"): \(error.localizedDescription)"
+                    } else if let opened, self.identity(opened) != process {
+                        self.session.revoke(process)
+                        self.intercept(opened, explicitOpen: true)
                     }
                 }
-            } else {
-                _ = app.activate(options: [.activateIgnoringOtherApps])
-                (NSApp.delegate as? AppDelegate)?.restoreBackgroundModeIfNeeded()
+            }
+        } else {
+            _ = app.activate(options: [.activateIgnoringOtherApps])
+            (NSApp.delegate as? AppDelegate)?.restoreBackgroundModeIfNeeded()
+        }
+    }
+
+    // This path authenticates before launching, so even the first frame of a
+    // cold launch cannot precede the password prompt.
+    func openFromMenu(_ item: ProtectedApp) {
+        guard isMonitoring, sessionIsActive, !isPresentingLock, authenticationID == nil,
+              protectedApps.contains(item), item.isEnabled,
+              let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: item.bundleIdentifier) else { return }
+        let token = UUID()
+        menuRequest = token
+        DispatchQueue.main.asyncAfter(deadline: .now() + 65) { [weak self] in
+            if self?.menuRequest == token { self?.cancelPendingAuthentication() }
+        }
+        preparePrompt(token, target: nil) { [weak self] in
+            self?.authenticate(reason: "Unlock \(item.name)") { [weak self] success in
+                guard let self, self.menuRequest == token else { return }
+                guard success, self.protectedApps.contains(item) else {
+                    self.cancelPendingAuthentication()
+                    return
+                }
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = false
+                config.hides = true
+                config.createsNewApplicationInstance = false
+                NSWorkspace.shared.openApplication(at: url, configuration: config) { [weak self] app, error in
+                    DispatchQueue.main.async {
+                        guard let self, self.menuRequest == token else { return }
+                        guard error == nil, let app, !app.isTerminated, self.sessionIsActive,
+                              app.bundleIdentifier == item.bundleIdentifier, self.isProtected(app) else {
+                            self.cancelPendingAuthentication()
+                            return
+                        }
+                        let process = self.identity(app)
+                        self.menuRequest = nil
+                        self.session.revoke(process)
+                        guard let request = self.session.begin(process),
+                              self.session.finish(request, process: process, success: true) else { return }
+                        self.reveal(app, process: process)
+                    }
+                }
             }
         }
     }
@@ -363,6 +455,7 @@ final class AppLockManager: ObservableObject {
     }
 
     private func cancelPendingAuthentication() {
+        menuRequest = nil
         authenticationID = nil
         context?.invalidate()
         context = nil

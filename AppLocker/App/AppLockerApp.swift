@@ -16,7 +16,7 @@ struct AppLockerApp {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     private let logger = Logger(subsystem: "com.applock.AppLocker", category: "Lifecycle")
     private var statusItem: NSStatusItem?
     private var dashboard: NSWindow?
@@ -41,6 +41,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Stop Protection Until Login…", action: #selector(stopProtection), keyEquivalent: ""))
         for entry in menu.items where entry.action != nil { entry.target = self }
+        menu.delegate = self
         item.menu = menu
         statusItem = item
 
@@ -60,6 +61,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         editItem.submenu = edit
         main.addItem(editItem)
         NSApp.mainMenu = main
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        for entry in menu.items where entry.representedObject is ProtectedApp { menu.removeItem(entry) }
+        for app in AppLockManager.shared.protectedApps.reversed() where app.isEnabled {
+            let entry = NSMenuItem(title: "Unlock & Open \(app.name)…", action: #selector(openProtected(_:)), keyEquivalent: "")
+            entry.representedObject = app
+            entry.target = self
+            menu.insertItem(entry, at: 0)
+        }
+    }
+
+    @objc private func openProtected(_ sender: NSMenuItem) {
+        guard let item = sender.representedObject as? ProtectedApp else { return }
+        DispatchQueue.main.async { AppLockManager.shared.openFromMenu(item) }
     }
 
     @objc func showMainWindow() {
